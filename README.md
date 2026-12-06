@@ -1,104 +1,110 @@
 # Affinity Clarity
 
-A Blender 5.1 addon that turns exported Revit models into fully textured architectural 3D scenes using local AI. The pipeline connects Blender to a local LLM (Gemma 3 4B via vLLM) and a ComfyUI SDXL backend to auto-generate and apply PBR materials to every element in the scene.
+Affinity Clarity turns a laser scan or set of panoramas into a labeled 3D mesh, so each surface (wall, floor, stair, handrail, door, ceiling) can be given the right material. The current version is a Python prototype in `prototype/`. It is tested on the Faber House scan.
+
+> The earlier Blender addon (`Affinity Clarity v2.py` to `v11.py`, `Clarity_Join.py`) is **retired** and kept only for history. It classified objects by name only, lost Revit material slots when joining objects, and produced non-seamless, non-PBR SDXL textures. The prototype replaces it.
 
 ---
 
 ## Status
 
-**Current version: v11** — All 4 phases are working correctly end-to-end.
-
-| Phase | Status |
+| Stage | Status |
 |-------|--------|
-| Phase 1 — Prepare Scene | ✅ Working |
-| Phase 2 — LLM Translation | ✅ Working |
-| Phase 3 — Texture Generation | ✅ Working |
-| Phase 4 — Material Application + Lighting | ✅ Working |
+| E57 point cloud reader | Working |
+| Streamed mesh decoder (Affinity Scan Studio Pro) | Working (triangle count matches the manifest) |
+| Panorama pose registration to the mesh | Working (verified on interior views) |
+| Panorama to flat views to SAM masks to CLIP names | Working, naming quality is weak |
+| Project labels onto the mesh | Working (14.8% of vertices labeled on the staircase crop) |
+| Class to material / texture step | **Not built** |
+| Blender / render stage, photoreal pass (ControlNet) | **Not built** |
+| Whole-house run | **Not built** |
 
 ---
 
-## What it does
+## Pipeline
 
-### Phase 1 — Prepare Scene
-Groups and joins all scene mesh objects by base name, stripping Revit-specific suffixes like `.001` and `[...]`. Stores the resulting element label list in a scene IDProperty (`affinity_element_labels`) for use in Phase 2.
+```
+E57 scan ──► e57_to_cloud.py ──► downsampled cloud ──► classify_and_assign.py   (geometry-rule baseline)
 
-### Phase 2 — LLM Translation
-Sends the element labels along with a user-defined aesthetic prompt to a Gemma 3 4B model served via a vLLM OpenAI-compatible endpoint. Returns a JSON map of element labels → SDXL texture generation prompts. Runs in a background thread with a 0.5s modal timer so Blender's UI stays responsive.
+Tour mesh (lod.json + lod/) ──► lod_decoder.py ──► mesh
+Panoramas + nodes.json poses ──► pose_check.py (alignment check)
+                              └─► staircase_test.py: flat views ► SAM 2.1 masks ► CLIP names
+                                         └─► project_labels_to_mesh.py ──► labeled .ply
+                                         └─► render_label_check.py (mesh vs photo comparison)
+```
 
-### Phase 3 — Texture Generation
-Generates 1024×1024 albedo textures for each label via SDXL 1.0 through a ComfyUI backend:
-- Submits workflows to `/prompt`
-- Polls `/history` until generation is complete
-- Downloads finished images from `/view`
-- Saves PNGs locally in an `affinity_textures/` folder next to the `.blend` file
-
-Progress is shown live in the panel (e.g. `Generating 3/12 — Floor Slab`).
-
-### Phase 4 — Material Application + Lighting
-- Builds a Principled BSDF material for each label, wiring the albedo texture through a Mapping node
-- Assigns materials to scene objects matched by name
-- Configures Hosek-Wilkie procedural sky lighting based on a mood keyword
-
-**Available mood keywords:** `sunrise` · `morning` · `midday` · `afternoon` · `golden` · `sunset` · `dusk` · `night` · `overcast` · `cloudy` · `studio`
-
----
-
-## Requirements
-
-- Blender 5.1+
-- [vLLM](https://github.com/vllm-project/vllm) serving Gemma 3 4B on an OpenAI-compatible endpoint (default: `http://localhost:8000/v1`)
-- [ComfyUI](https://github.com/comfyanonymous/ComfyUI) with SDXL 1.0 checkpoint (default: `sd_xl_base_1.0.safetensors`)
+| Script | What it does |
+|--------|--------------|
+| `e57_to_cloud.py` | Chunked E57 reader and voxel downsampler. Handles scanners that write 16-bit color while declaring 8-bit. |
+| `classify_and_assign.py` | Rule-based point classifier (geometry and color). A baseline stand-in for a learned classifier. Weak: about 34% unclassified. |
+| `lod_decoder.py` | Decodes the Affinity Scan Studio Pro streamed mesh (`lod.json` + `lod/*.bin.gz`) into arrays or PLY. |
+| `pose_check.py` | Confirms panorama poses register with the mesh. Convention: azimuth sign -1, `local = Rᵀ(world − pos)`. |
+| `staircase_test.py` | Cuts panoramas into flat views, segments them with SAM 2.1, names each mask with CLIP. |
+| `mesh_render.py` | GPU triangle renderer (moderngl) giving a real depth buffer for visibility tests. |
+| `project_labels_to_mesh.py` | Votes the 2D labels onto visible mesh vertices (pooled over 20 cm) and writes PLYs for MeshLab. |
+| `render_label_check.py` | Renders the labeled mesh from the photo cameras next to the photo and its 2D labels. |
 
 ---
 
-## Installation
+## Dependencies
 
-1. Download `Affinity Clarity v11.py`
-2. In Blender: **Edit → Preferences → Add-ons → Install**
-3. Select the `.py` file and enable **Affinity — Clarity Pipeline**
-4. Open the **View3D → Sidebar → Affinity** panel
+### Local AI models
+
+All models run locally on Apple GPU (MPS). Run with `HF_HUB_OFFLINE=1` once the weights are cached.
+
+| Model | Source | Role | Status |
+|-------|--------|------|--------|
+| **SAM 2.1 hiera-small** | `facebook/sam2.1-hiera-small` (Hugging Face) | Segments each flat view into unlabeled masks from a grid of point prompts. | In use, good mask quality |
+| **CLIP ViT-B/32 (laion2B)** | `laion/CLIP-ViT-B-32-laion2B-s34B-b79K` (open_clip) | Names each mask by matching a crop of it against a text vocabulary. | In use, **weakest link**: it names almost everything, so its "named" rate is not a quality measure. Stair steps, rug and floor are often mislabeled. |
+| **Gemma 4 12B (vision)** | LM Studio | Candidate replacement namer. Not wired in yet. | Planned |
+| **Qwen3.5 9B** | LM Studio | Text model, available locally. | Not used |
+| **SAM 3** | n/a | Possible replacement if it supports text prompts. Not evaluated. | Evaluate |
+| **ControlNet + SDXL/FLUX** (cloud GPU) | n/a | Photoreal pass for the final render. | Planned |
+
+External tools to compare: Neurones 3D desktop build (point cloud classifier, paid, classifies but does not make textures).
+
+### Software
+
+- Python 3.12 ML environment: `torch torchvision transformers open_clip_torch pillow numpy scipy matplotlib safetensors accelerate moderngl`
+- Python 3.14 environment with `pye57` for E57 reading (`e57_to_cloud.py` only)
+- [LM Studio](https://lmstudio.ai) with its local server running, only if you use Gemma or Qwen
+- MeshLab, to view the output `.ply` files (vertex colors on, lights off)
+
+### Data inputs
+
+- E57 scan, for example `Faber_House_2026-05-06-172816.e57` (201M points, 8.4 GB)
+- Affinity Scan Studio Pro tour folder: `lod.json` + `lod/` mesh, panoramas, `nodes.json` poses, `stairs.json`
 
 ---
 
 ## Usage
 
-1. Import your Revit model (FBX/OBJ export)
-2. **Phase 1:** Click **Group & Join Similar Objects** — Blender merges duplicate element meshes and lists all element types found
-3. **Phase 2:** Enter your LLM endpoint URL, API key (if any), and an aesthetic prompt (e.g. `"modern minimalist, warm concrete and oak"`). Click **Generate Material Descriptions**
-4. **Phase 3:** Enter your ComfyUI URL and SDXL checkpoint filename. Click **Generate Textures** and watch progress in real time
-5. **Phase 4:** Enter a lighting mood (e.g. `"golden hour sunset"`). Click **Apply Materials & Lighting**
-
----
-
-## Key Bug Fixes (Version History)
-
-| Version | Fix |
-|---------|-----|
-| v6 | Original release — used IDProperty dict for texture paths, caused 63-char `KeyError` on long Revit labels |
-| v7 | Fixed IDProperty limit — texture paths now stored as a JSON `StringProperty` (`affinity_texture_paths_json`). Two helpers `_get_texture_paths()` / `_set_texture_paths()` handle serialization transparently |
-| v8 | Fixed Blender 5.1 breaking `NISHITA` sky type — switched to `HOSEK_WILKIE`. Mood preset params updated from `air_density`/`dust_density`/`ozone_density` to `turbidity` (1–10) and `ground_albedo` (0–1) |
-| v9 | Fixed invisible textures on Revit exports — Revit meshes have no UV maps, so `ShaderNodeTexCoord` UV output returns nothing. Switched Mapping node to **Object coordinates** |
-| v10 | Added tiling scale of `8.0` to Mapping node — too large, caused bounding-box stretching on tall walls and large floor slabs |
-| v11 | Corrected tiling scale to `(0.5, 0.5, 0.5)` — tiles the texture every ~2 meters regardless of mesh dimensions. **Current version** |
-
----
-
-## File Structure
-
-```
-Affinity Clarity/
-├── Affinity Clarity v11.py        # Current production version
-├── Affinity Clarity v2–v10.py     # Version history
-├── Clarity_Join.py                # Standalone Phase 1 prototype
-└── Affinity Clarity Project Summary.pdf
+```bash
+export HF_HUB_OFFLINE=1
+python prototype/e57_to_cloud.py INPUT.e57 cloud.npz 0.05
+python prototype/lod_decoder.py TOUR_DIR out.ply 2
+python prototype/staircase_test.py --nodes 213 214 215 216 217 218 219
+python prototype/project_labels_to_mesh.py --radius 14 --level 1
+python prototype/render_label_check.py
 ```
 
+Outputs go to `prototype/output_*/` (git-ignored). Open `output_staircase/mesh/staircase_labels.ply` in MeshLab. `legend.png` is the color key.
+
+Note: `staircase_test.py` and `pose_check.py` have the tour path hard-coded. Edit `TOUR` before running on another scan.
+
 ---
 
-## Architecture Notes
+## Known limits
 
-- All network calls (LLM + ComfyUI) run in **daemon threads** to avoid blocking Blender's main thread
-- Modal operators with `event_timer_add` are used to poll thread completion and update the UI
-- Texture paths stored as JSON string to work around Blender's hard 63-character IDProperty key limit
-- Object-space texture coordinates ensure correct tiling on Revit meshes that have no UV data
-- Material names are truncated to 63 chars (`mat_name[:63]`) to respect Blender's data-block name limit
+- CLIP naming is unreliable. Swap it before trusting classes.
+- Only 7 of 244 panoramas were used, so only about 15% of the crop is labeled.
+- "person" (the scanner operator) is never placed on the mesh.
+- The class to material step does not exist yet. The plan is to default to "keep captured texture".
+
+## Next steps
+
+1. Replace CLIP with a stronger namer (Gemma 4 12B or SAM 3) and compare.
+2. Add more panoramas for coverage.
+3. Try the Neurones 3D desktop build on the E57 and compare classes.
+4. Build the class to material step on the labeled mesh.
+5. Decide the deliverable: rendered image, Blender scene, or USD/GLB export.
